@@ -219,7 +219,7 @@
         .r96-volume { display:inline-flex; align-items:center; gap:5px; flex:1; min-width:0; }
         .r96-volume input { flex:1; width:1px; min-width:28px; accent-color:#000080; cursor:pointer; }
         .r96-volume output { font:10px Consolas,monospace; min-width:26px; text-align:right; }
-        .r96-track-drawer[hidden] { display: none !important; }
+        .r96-track-drawer[hidden], [data-radio-signin][hidden] { display: none !important; }
         .r96-track-drawer { margin:1px 4px 4px; border:2px inset #a0a0a0; background:#e4e4e4; color:#000; padding:4px; max-height:170px; overflow:auto; }
         .r96-track-drawer button { display:block; width:100%; text-align:left; border:0; background:transparent; color:#000; padding:4px 3px; font:11px "MS Sans Serif",Tahoma,sans-serif; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
         .r96-track-drawer button[aria-current="true"] { background:#000080; color:white; }
@@ -442,6 +442,7 @@
           <label class="r96-volume" title="Volume on this device only">Vol <input type="range" min="0" max="100" step="5" value="75" data-volume aria-label="Local player volume"><output data-volume-label>75%</output></label>
         </div>
         <div class="r96-status" data-status aria-live="polite"></div>
+        <a class="r96-open" data-radio-signin href="https://mixtap.ljas.ca/" target="_blank" rel="noopener noreferrer" hidden>Open Mixtap to sign in ↗</a>
         <div class="r96-track-tab" data-local-tab><button class="r96-button" data-track-toggle type="button" aria-expanded="false">▤ TRACK LIST ▾</button></div>
         <div class="r96-track-drawer" data-local-tracks hidden></div>
         <div class="r96-controls">
@@ -622,7 +623,9 @@
     root.querySelector("[data-play]").textContent = radio
       ? (state.playing ? (state.listening ? "Mute" : "Listen") : "Off air")
       : state.playing ? "Pause" : "Play";
-    root.querySelector("[data-status]").textContent = radio
+    const authRequired = state.radioConnection === "auth-required";
+    root.querySelector("[data-radio-signin]").hidden = !authRequired;
+    root.querySelector("[data-status]").textContent = authRequired ? "Mixtap sign-in and app access required" : radio
       ? (state.radioConnection === "offline" ? "RADIO · Connection lost; retrying" :
           !state.radioState ? "RADIO · Connecting to Mixtap" :
           state.playing ? (!state.listening ? "RADIO · Muted on this PC" :
@@ -1125,6 +1128,12 @@
     return `${base}/api/rooms/${encodeURIComponent(state.room)}`;
   }
 
+  // Only the known LJAS Retro Room → Mixtap origin and station receive cookies.
+  function usesLjasRadioSession() {
+    return window.location.origin === "https://retro.ljas.ca" && state.room === "retro96" &&
+      typeof state.hubUrl === "string" && state.hubUrl.replace(/\/+$/, "") === "https://mixtap.ljas.ca";
+  }
+
   function startRoomSync(root) {
     if (!state.sync) return;
     window.clearInterval(state.pollTimer);
@@ -1134,7 +1143,7 @@
     // Live events eliminate the old 2.5-second stop delay; polling is fallback.
     if (typeof window.EventSource === 'function') {
       try {
-        const live = new window.EventSource(`${roomEndpoint()}/events`);
+        const live = new window.EventSource(`${roomEndpoint()}/events`, { withCredentials: usesLjasRadioSession() });
         state.liveEvents = live;
         live.addEventListener('room',(event)=>{
           if (!root.isConnected) { live.close(); if(state.liveEvents===live)state.liveEvents=null; return; }
@@ -1177,17 +1186,34 @@
 
   async function fetchRoom(root) {
     try {
-      const response = await fetch(roomEndpoint(), { cache: "no-store" });
+      const response = await fetch(roomEndpoint(), { cache: "no-store", credentials: usesLjasRadioSession() ? "include" : "same-origin", redirect: usesLjasRadioSession() ? "error" : "follow" });
+      if (usesLjasRadioSession() && (response.status === 401 || response.status === 403)) {
+        state.radioConnection = "auth-required";
+        state.radioState = null;
+        state.radioVersion = null;
+        state.liveEvents?.close();
+        state.liveEvents = null;
+        if (broadcastPlaying()) {
+          state.playing = false;
+          state.radioLocalPlaying = false;
+          state.radioLocalStartedAt = 0;
+          clearProviderPlayer(root);
+        }
+        renderLabels(root);
+        return;
+      }
       if (!response.ok) throw new Error(`Room unavailable (${response.status})`);
       const roomState = await response.json();
+      const restoreLiveSync = usesLjasRadioSession() && state.radioConnection === "auth-required" && !state.liveEvents;
       if (state.radioConnection !== "connected") {
         state.radioConnection = "connected";
         updateControls(root);
       }
       if(String(roomState.version||'').startsWith('stopped:'))applyMasterStop(root,roomState);
       else applyRoomState(root,roomState);
+      if (restoreLiveSync && root.isConnected) startRoomSync(root);
     } catch (_) {
-      state.radioConnection = "offline";
+      if (state.radioConnection !== "auth-required") state.radioConnection = "offline";
       renderLabels(root);
     }
   }
